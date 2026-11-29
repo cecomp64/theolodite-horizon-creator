@@ -28,7 +28,8 @@ described below are obvious in the chart and hard to see in the numbers.
 | Option | Default | Meaning |
 |---|---|---|
 | `-o, --output FILE` | `horizon.ghrz` | Output file; `-` writes to stdout |
-| `-p, --plot FILE.html` | off | Also write an interactive chart: samples, horizon, rejected samples and gaps, plus a polar sky view. Hover to read values; point at a sample to see its time and file |
+| `-p, --plot FILE.html` | off | Also write an interactive chart: samples, horizon, rejected samples and gaps, plus a polar sky view. Hover to read values; point at a sample to see its time and file. Legend checkboxes show or hide the sample and rejected points |
+| `--hide-samples` | | Open the `--plot` chart with the sample points hidden |
 | `-m, --merge {max,min}` | `max` | Which altitude to keep when several readings fall in the same azimuth bin |
 | `-r, --resolution DEG` | `1.0` | Azimuth bin width |
 | `-b, --bridge DEG` | `15` | Interpolate along each sweep between consecutive samples up to DEG apart; `0` disables |

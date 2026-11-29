@@ -371,6 +371,9 @@ h1{font-size:20px;margin:0 0 2px;font-weight:600}
 .stats{display:flex;gap:28px;flex-wrap:wrap;margin:0 0 18px}
 .stat b{display:block;font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
 .stat span{color:var(--text-secondary);font-size:12px}
+.tog{cursor:pointer;user-select:none}
+.tog input{margin:0 6px 0 0;vertical-align:middle;accent-color:var(--series-1)}
+.hide-samples .pts-samples,.hide-rejected .pts-rejected{display:none}
 .legend{display:flex;gap:18px;flex-wrap:wrap;color:var(--text-secondary);
  font-size:12px;margin:0 0 6px}
 .legend i{display:inline-block;vertical-align:middle;margin-right:6px}
@@ -408,7 +411,8 @@ def _interp_circular(points: list[tuple[float, float]], az: float) -> float:
 def render_plot_html(points: list[tuple[float, float]],
                      samples: list[Sample], rejected: list[Sample],
                      gaps: list[tuple[float, float]], title: str,
-                     subtitle: str, warnings: list[str]) -> str:
+                     subtitle: str, warnings: list[str],
+                     hide_samples: bool = False) -> str:
     import html
     import json
 
@@ -459,13 +463,16 @@ def render_plot_html(points: list[tuple[float, float]],
     c.append(f'<polygon points="{X(0):.1f},{Y(y_lo):.1f} {area} '
              f'{X(360):.1f},{Y(y_lo):.1f}" fill="var(--series-1)" '
              f'fill-opacity="0.10"/>')
+    c.append('<g class="pts-samples">')
     for s in samples:
         c.append(f'<circle cx="{X(s.azimuth):.1f}" cy="{Y(s.altitude):.1f}" '
                  f'r="2.5" fill="var(--sample)" fill-opacity="0.45"/>')
+    c.append('</g><g class="pts-rejected">')
     for s in rejected:
         c.append(f'<circle cx="{X(s.azimuth):.1f}" cy="{Y(s.altitude):.1f}" '
                  f'r="4" fill="var(--series-2)" stroke="var(--surface-1)" '
                  f'stroke-width="2"/>')
+    c.append('</g>')
     c.append(f'<polyline points="{area}" fill="none" stroke="var(--series-1)" '
              f'stroke-width="2" stroke-linejoin="round"/>')
     c.append(f'<line id="xh" y1="{mt}" y2="{mt+ph}" stroke="var(--text-secondary)"'
@@ -515,15 +522,18 @@ def render_plot_html(points: list[tuple[float, float]],
             cy - (R + 14) * math.cos(math.radians(az))
         p.append(f'<text x="{lx:.1f}" y="{ly+4:.1f}" text-anchor="middle" '
                  f'style="fill:var(--text-primary)">{lab}</text>')
+    p.append('<g class="pts-samples">')
     for s in samples:
         x, y = polar(s.azimuth, s.altitude)
         p.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2" '
                  f'fill="var(--sample)" fill-opacity="0.45"/>')
+    p.append('</g><g class="pts-rejected">')
     for s in rejected:
         x, y = polar(s.azimuth, s.altitude)
         p.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.5" '
                  f'fill="var(--series-2)" stroke="var(--surface-1)" '
                  f'stroke-width="1.5"/>')
+    p.append('</g>')
     p.append(f'<polygon points="{hpoly}" fill="none" stroke="var(--series-1)" '
              f'stroke-width="2" stroke-linejoin="round"/>')
     p.append(f'<line id="sxh" x1="{cx}" y1="{cy}" stroke="var(--text-secondary)" '
@@ -550,12 +560,17 @@ def render_plot_html(points: list[tuple[float, float]],
     legend = [
         '<span><i style="width:18px;height:2px;background:var(--series-1)">'
         '</i>Horizon</span>',
-        '<span><i style="width:7px;height:7px;border-radius:50%;'
-        'background:var(--sample);opacity:.6"></i>Samples</span>',
+        f'<label class="tog"><input type="checkbox" id="show-samples"'
+        f'{"" if hide_samples else " checked"}><i style="width:7px;height:7px;'
+        f'border-radius:50%;background:var(--sample);opacity:.6"></i>'
+        f'Samples</label>',
     ]
     if rejected:
-        legend.append('<span><i style="width:8px;height:8px;border-radius:50%;'
-                      'background:var(--series-2)"></i>Rejected</span>')
+        legend.append(
+            f'<label class="tog"><input type="checkbox" id="show-rejected"'
+            f'{"" if hide_samples else " checked"}><i style="width:8px;'
+            f'height:8px;border-radius:50%;background:var(--series-2)"></i>'
+            f'Rejected</label>')
     if gaps:
         legend.append('<span><i style="width:14px;height:10px;'
                       'background:var(--gap);border:1px solid var(--grid)">'
@@ -615,9 +630,21 @@ def render_plot_html(points: list[tuple[float, float]],
   }}
   const cPts = S.map(s => [cX(s[0]), cY(s[1])]);
   const sPts = S.map(s => sP(s[0], s[1]));
-  function nearest(list, x, y, maxd) {{
+  // Legend checkboxes show/hide the raw points; hidden points can't be hovered.
+  const root = document.querySelector('.viz-root');
+  const shown = {{0: true, 1: true}};
+  [['show-samples', 'hide-samples', 0], ['show-rejected', 'hide-rejected', 1]]
+    .forEach(([id, cls, k]) => {{
+      const box = $(id);
+      if (!box) return;
+      const apply = () => {{ shown[k] = box.checked; root.classList.toggle(cls, !box.checked); }};
+      box.addEventListener('change', apply); apply();
+    }});
+  const visible = i => shown[S[i][4]];
+  function nearest(list, x, y, maxd, ok) {{
     let best = -1, bd = maxd * maxd;
     for (let i = 0; i < list.length; i++) {{
+      if (ok && !ok(i)) continue;
       const dx = list[i][0] - x, dy = list[i][1] - y, d = dx*dx + dy*dy;
       if (d < bd) {{ bd = d; best = i; }}
     }}
@@ -667,7 +694,7 @@ def render_plot_html(points: list[tuple[float, float]],
   const cart = $('cart');
   $('hit').addEventListener('mousemove', e => {{
     const [x, y, k, px, py] = toView(cart, e);
-    const sel = nearest(cPts, x, y, 6);
+    const sel = nearest(cPts, x, y, 6, visible);
     const az = sel >= 0 ? S[sel][0] : Math.max(0, Math.min(360, (x - ml) / pw * 360));
     const h = mark(az, sel);
     $('tip').innerHTML = `Azimuth <b>${{az.toFixed(1)}}°</b> ${{compass(az)}}`
@@ -679,7 +706,7 @@ def render_plot_html(points: list[tuple[float, float]],
   const sky = $('sky');
   $('shit').addEventListener('mousemove', e => {{
     const [x, y, k, px, py] = toView(sky, e);
-    const sel = nearest(sPts, x, y, 6);
+    const sel = nearest(sPts, x, y, 6, visible);
     const dx = x - cx, dy = cy - y, r = Math.hypot(dx, dy);
     const az = sel >= 0 ? S[sel][0] : (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
     const h = mark(az, sel);
@@ -742,6 +769,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-p", "--plot", metavar="FILE.html", default=None,
                    help="also write an HTML visualization of the samples and "
                         "the resulting horizon")
+    p.add_argument("--hide-samples", action="store_true",
+                   help="open the --plot chart with the raw sample points "
+                        "hidden (they can still be switched on in the chart)")
     p.add_argument("--no-close", action="store_true",
                    help="do not add wrap-around points at azimuth 0 and 360")
     p.add_argument("--decimals", type=int, default=2,
@@ -835,7 +865,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.plot:
         title = "Horizon: " + ", ".join(p.stem for p in args.inputs)
         page = render_plot_html(points, samples, rejected, gaps, title,
-                                header[2], warnings)
+                                header[2], warnings,
+                                hide_samples=args.hide_samples)
         Path(args.plot).write_text(page, encoding="utf-8")
         log(f"wrote visualization to {args.plot}")
     return 0
