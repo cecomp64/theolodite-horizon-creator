@@ -144,6 +144,33 @@ def same_run(prev: Sample | None, s: Sample, max_gap_s: float = 2.0) -> bool:
     return True
 
 
+def parse_time_window(spec: str):
+    """Parse 'HH:MM:SS-HH:MM:SS' (optionally 'FILE@HH:MM:SS-HH:MM:SS')."""
+    from datetime import time as dtime
+    source, _, rng = spec.rpartition("@")
+    try:
+        start, end = (dtime.fromisoformat(x.strip().replace(".", ":"))
+                      for x in rng.split("-"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"bad time window {spec!r}; expected HH:MM:SS-HH:MM:SS")
+    return (source or None, start, end)
+
+
+def exclude_time_windows(samples: list[Sample], windows
+                         ) -> tuple[list[Sample], list[Sample]]:
+    """Drop samples recorded inside any (source, start, end) window."""
+    kept, dropped = [], []
+    for s in samples:
+        t = s.time.time() if s.time else None
+        hit = t is not None and any(
+            (src is None or src in (s.source, Path(s.source).stem))
+            and start <= t <= end
+            for src, start, end in windows)
+        (dropped if hit else kept).append(s)
+    return kept, dropped
+
+
 def reject_heading_spikes(samples: list[Sample], max_step: float,
                           max_gap_s: float = 2.0
                           ) -> tuple[list[Sample], list[Sample]]:
@@ -206,6 +233,38 @@ def merge_into_bins(samples: list[Sample], resolution: float, mode: str,
                             prev.altitude + t * (s.altitude - prev.altitude))
         prev = s
     return bins
+
+
+def fill_short_gaps(bins: dict[int, float], resolution: float,
+                    max_gap: float) -> dict[int, float]:
+    """
+    Linearly interpolate across gaps of at most `max_gap` degrees (e.g. where
+    a recording was paused mid-obstruction). Wider gaps are left empty so
+    that, when several files are merged, another file can supply them.
+    """
+    if max_gap <= 0 or len(bins) < 2:
+        return dict(bins)
+    nbins = round(360.0 / resolution)
+    keys = sorted(bins)
+    out = dict(bins)
+    for a, b in zip(keys, keys[1:] + [keys[0] + nbins]):
+        span = b - a
+        if 1 < span and span * resolution <= max_gap:
+            ha, hb = bins[a], bins[b % nbins]
+            for k in range(1, span):
+                out[(a + k) % nbins] = ha + (hb - ha) * k / span
+    return out
+
+
+def combine_bins(per_file: list[dict[int, float]],
+                 mode: str) -> dict[int, float]:
+    """Merge several files' bins, keeping the max (or min) per bin."""
+    pick = max if mode == "max" else min
+    out: dict[int, float] = {}
+    for bins in per_file:
+        for b, h in bins.items():
+            out[b] = h if b not in out else pick(out[b], h)
+    return out
 
 
 def smooth_bins(bins: dict[int, float], resolution: float, window: float,
@@ -323,6 +382,7 @@ svg text{fill:var(--text-secondary);font-size:11px;font-variant-numeric:tabular-
  color:var(--text-primary);border:1px solid var(--axis);border-radius:6px;
  padding:6px 9px;font-size:12px;white-space:nowrap;display:none;
  font-variant-numeric:tabular-nums;box-shadow:0 2px 8px rgba(0,0,0,.12)}
+.cap{color:var(--text-secondary);font-size:12px;margin:4px 0 0}
 .warn{color:var(--text-secondary);font-size:12px;margin:12px 0 0;max-width:960px}
 details{margin-top:18px;color:var(--text-secondary)}
 table{border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums;
@@ -363,10 +423,10 @@ def render_plot_html(points: list[tuple[float, float]],
     all_alts = [s.altitude for s in samples + rejected] + \
                [h for _, h in line_pts]
     y_lo = math.floor(min(min(all_alts), 0.0) / 10.0) * 10.0
-    y_hi = math.ceil(max(max(all_alts), 10.0) / 10.0) * 10.0
+    y_hi = 90.0  # always show up to the zenith
 
     # ---- Cartesian azimuth/altitude chart --------------------------------
-    W, H = 960, 380
+    W, H = 960, 440
     ml, mr, mt, mb = 44, 28, 12, 34
     pw, ph = W - ml - mr, H - mt - mb
 
@@ -412,53 +472,68 @@ def render_plot_html(points: list[tuple[float, float]],
              f' stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>')
     c.append(f'<circle id="xd" r="5" fill="var(--series-1)" '
              f'stroke="var(--surface-1)" stroke-width="2" visibility="hidden"/>')
+    c.append(f'<circle id="csel" r="5" fill="none" stroke="var(--text-primary)" '
+             f'stroke-width="1.5" visibility="hidden"/>')
     c.append(f'<rect id="hit" x="{ml}" y="{mt}" width="{pw}" height="{ph}" '
              f'fill="transparent"/>')
     c.append("</svg>")
     cart_svg = "\n".join(c)
 
     # ---- Polar sky view (zenith centre, compass orientation) -------------
+    # Outer ring is altitude 0; anything below the horizon is pinned to it.
     P = 380
     cx = cy = P / 2
     R = P / 2 - 26
-    r_lo = min(y_lo, 0.0)
 
     def polar(az, alt):
-        r = R * (90.0 - max(min(alt, 90.0), r_lo)) / (90.0 - r_lo)
+        r = R * (90.0 - max(min(alt, 90.0), 0.0)) / 90.0
         t = math.radians(az)
         return cx + r * math.sin(t), cy - r * math.cos(t)
 
-    p = [f'<svg viewBox="0 0 {P} {P}" width="{P}" height="{P}" role="img" '
-         f'aria-label="Polar view of the horizon, zenith at centre">']
-    ring = polar(0, r_lo)[1]
-    p.append(f'<circle cx="{cx}" cy="{cy}" r="{cy-ring:.1f}" '
-             f'fill="none" stroke="var(--grid)"/>')
+    p = [f'<svg id="sky" viewBox="0 0 {P} {P}" width="{P}" height="{P}" '
+         f'role="img" aria-label="Polar view of the horizon, zenith at centre">']
     # Obstruction: everything between the horizon polygon and outer ring.
     hpoly = " ".join("{:.1f},{:.1f}".format(*polar(a, h)) for a, h in line_pts)
     p.append(f'<path fill-rule="evenodd" fill="var(--series-1)" '
              f'fill-opacity="0.18" d="M{cx-R:.1f},{cy} a{R:.1f},{R:.1f} 0 1,0 '
              f'{2*R:.1f},0 a{R:.1f},{R:.1f} 0 1,0 {-2*R:.1f},0 Z '
              f'M{hpoly} Z"/>')
-    for alt in range(int(r_lo), 90, 30 if r_lo >= -10 else 20):
-        x0, y0 = polar(0, alt)
-        rr = cy - y0
+    for alt in range(0, 90, 15):
+        rr = R * (90 - alt) / 90.0
         stroke = "var(--axis)" if alt == 0 else "var(--grid)"
         p.append(f'<circle cx="{cx}" cy="{cy}" r="{rr:.1f}" fill="none" '
                  f'stroke="{stroke}"/>')
-        if alt != r_lo:  # outermost label would collide with "N"
-            p.append(f'<text x="{cx+3}" y="{y0-3:.1f}">{alt}°</text>')
+        if alt:  # the 0° label would collide with "N"
+            p.append(f'<text x="{cx+3}" y="{cy-rr-3:.1f}">{alt}°</text>')
     for az, lab in _COMPASS.items():
         if az == 360:
             continue
-        x1, y1 = polar(az, r_lo)
+        x1, y1 = polar(az, 0)
         p.append(f'<line x1="{cx}" y1="{cy}" x2="{x1:.1f}" y2="{y1:.1f}" '
                  f'stroke="var(--grid)"/>')
         lx, ly = cx + (R + 14) * math.sin(math.radians(az)), \
             cy - (R + 14) * math.cos(math.radians(az))
         p.append(f'<text x="{lx:.1f}" y="{ly+4:.1f}" text-anchor="middle" '
                  f'style="fill:var(--text-primary)">{lab}</text>')
+    for s in samples:
+        x, y = polar(s.azimuth, s.altitude)
+        p.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2" '
+                 f'fill="var(--sample)" fill-opacity="0.45"/>')
+    for s in rejected:
+        x, y = polar(s.azimuth, s.altitude)
+        p.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.5" '
+                 f'fill="var(--series-2)" stroke="var(--surface-1)" '
+                 f'stroke-width="1.5"/>')
     p.append(f'<polygon points="{hpoly}" fill="none" stroke="var(--series-1)" '
              f'stroke-width="2" stroke-linejoin="round"/>')
+    p.append(f'<line id="sxh" x1="{cx}" y1="{cy}" stroke="var(--text-secondary)" '
+             f'stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>')
+    p.append(f'<circle id="sxd" r="5" fill="var(--series-1)" '
+             f'stroke="var(--surface-1)" stroke-width="2" visibility="hidden"/>')
+    p.append(f'<circle id="ssel" r="5" fill="none" stroke="var(--text-primary)" '
+             f'stroke-width="1.5" visibility="hidden"/>')
+    p.append(f'<circle id="shit" cx="{cx}" cy="{cy}" r="{R+12:.1f}" '
+             f'fill="transparent"/>')
     p.append("</svg>")
     polar_svg = "\n".join(p)
 
@@ -467,7 +542,7 @@ def render_plot_html(points: list[tuple[float, float]],
     covered = 360.0 - sum((b - a) % 360.0 for a, b in gaps)
     stats = [
         (f"{len(samples)}", "samples used"),
-        (f"{len(rejected)}", "rejected as compass spikes"),
+        (f"{len(rejected)}", "samples rejected"),
         (f"{max(measured):.1f}°" if measured else "–", "highest horizon"),
         (f"{min(measured):.1f}°" if measured else "–", "lowest horizon"),
         (f"{covered:.0f}°", "of 360° azimuth measured"),
@@ -480,7 +555,7 @@ def render_plot_html(points: list[tuple[float, float]],
     ]
     if rejected:
         legend.append('<span><i style="width:8px;height:8px;border-radius:50%;'
-                      'background:var(--series-2)"></i>Rejected (spike)</span>')
+                      'background:var(--series-2)"></i>Rejected</span>')
     if gaps:
         legend.append('<span><i style="width:14px;height:10px;'
                       'background:var(--gap);border:1px solid var(--grid)">'
@@ -489,6 +564,13 @@ def render_plot_html(points: list[tuple[float, float]],
                    for a, h in points)
     warn_html = "".join(f'<p class="warn">⚠ {esc(w)}</p>' for w in warnings)
     js_data = json.dumps([[round(a, 3), round(h, 3)] for a, h in line_pts])
+    sources = list(dict.fromkeys(s.source for s in samples + rejected))
+    js_samples = json.dumps(
+        [[round(s.azimuth, 2), round(s.altitude, 2),
+          s.time.strftime("%H:%M:%S") if s.time else "",
+          sources.index(s.source), rej]
+         for rej, group in ((0, samples), (1, rejected)) for s in group])
+    js_sources = json.dumps(sources)
 
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -500,7 +582,8 @@ def render_plot_html(points: list[tuple[float, float]],
 <div class="legend">{"".join(legend)}</div>
 <div class="row">
  <div class="panel"><h2>Altitude by azimuth</h2>{cart_svg}<div class="tip" id="tip"></div></div>
- <div class="panel"><h2>Sky view (zenith at centre, north up, east right)</h2>{polar_svg}</div>
+ <div class="panel" style="width:{P}px"><h2>Sky view</h2>{polar_svg}<div class="tip" id="stip"></div>
+  <p class="cap">Zenith at centre, horizon (0°) at the rim; north up, east right. Altitudes below 0° are drawn at the rim.</p></div>
 </div>
 {warn_html}
 <details><summary>Horizon points (table)</summary>
@@ -508,11 +591,14 @@ def render_plot_html(points: list[tuple[float, float]],
 </div>
 <script>
 (() => {{
-  const pts = {js_data}, ml={ml}, pw={pw}, mt={mt}, ph={ph}, ylo={y_lo}, yhi={y_hi};
-  const svg = document.getElementById('cart'), hit = document.getElementById('hit');
-  const xh = document.getElementById('xh'), xd = document.getElementById('xd');
-  const tip = document.getElementById('tip');
+  const pts = {js_data}, S = {js_samples}, SRC = {js_sources};
+  const ml={ml}, pw={pw}, mt={mt}, ph={ph}, ylo={y_lo}, yhi={y_hi};
+  const cx={cx}, cy={cy}, R={R:.3f};
+  const $ = id => document.getElementById(id);
+  const show = (el, on) => el.setAttribute('visibility', on ? 'visible' : 'hidden');
+  const set = (el, attrs) => {{ for (const k in attrs) el.setAttribute(k, attrs[k]); }};
   const comp = ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
+  const compass = az => comp[Math.round(az / 22.5) % 16];
   function alt(az) {{
     for (let i = 1; i < pts.length; i++) {{
       const [a0,h0] = pts[i-1], [a1,h1] = pts[i];
@@ -520,24 +606,91 @@ def render_plot_html(points: list[tuple[float, float]],
     }}
     return pts[pts.length-1][1];
   }}
-  hit.addEventListener('mousemove', e => {{
-    const r = svg.getBoundingClientRect(), sx = svg.viewBox.baseVal.width / r.width;
-    const x = (e.clientX - r.left) * sx;
-    const az = Math.max(0, Math.min(360, (x - ml) / pw * 360));
-    const h = alt(az), y = mt + (yhi - h) / (yhi - ylo) * ph;
-    xh.setAttribute('x1', x); xh.setAttribute('x2', x);
-    xd.setAttribute('cx', x); xd.setAttribute('cy', y);
-    xh.setAttribute('visibility','visible'); xd.setAttribute('visibility','visible');
-    tip.innerHTML = `Azimuth <b>${{az.toFixed(1)}}°</b> ${{comp[Math.round(az/22.5)%16]}}<br>Horizon <b>${{h.toFixed(1)}}°</b>`;
+  // chart coordinates
+  const cX = az => ml + az / 360 * pw;
+  const cY = h => mt + (yhi - h) / (yhi - ylo) * ph;
+  function sP(az, h) {{
+    const r = R * (90 - Math.max(0, Math.min(90, h))) / 90, t = az * Math.PI / 180;
+    return [cx + r * Math.sin(t), cy - r * Math.cos(t)];
+  }}
+  const cPts = S.map(s => [cX(s[0]), cY(s[1])]);
+  const sPts = S.map(s => sP(s[0], s[1]));
+  function nearest(list, x, y, maxd) {{
+    let best = -1, bd = maxd * maxd;
+    for (let i = 0; i < list.length; i++) {{
+      const dx = list[i][0] - x, dy = list[i][1] - y, d = dx*dx + dy*dy;
+      if (d < bd) {{ bd = d; best = i; }}
+    }}
+    return best;
+  }}
+  function sampleHtml(i) {{
+    if (i < 0) return '';
+    const s = S[i];
+    return `<br><span style="opacity:.7">Sample${{s[4] ? ' (rejected)' : ''}}:</span> `
+      + `<b>${{s[0].toFixed(0)}}°</b> az, <b>${{s[1].toFixed(1)}}°</b> alt`
+      + `<br><span style="opacity:.7">${{s[2]}} · ${{SRC[s[3]]}}</span>`;
+  }}
+  // Mark one azimuth on both charts; `sel` highlights a sample.
+  function mark(az, sel) {{
+    const h = alt(az), x = cX(az);
+    set($('xh'), {{x1: x, x2: x}}); set($('xd'), {{cx: x, cy: cY(h)}});
+    const [ex, ey] = sP(az, 0), [dx, dy] = sP(az, h);
+    set($('sxh'), {{x2: ex, y2: ey}}); set($('sxd'), {{cx: dx, cy: dy}});
+    ['xh','xd','sxh','sxd'].forEach(id => show($(id), true));
+    if (sel >= 0) {{
+      set($('csel'), {{cx: cPts[sel][0], cy: cPts[sel][1]}});
+      set($('ssel'), {{cx: sPts[sel][0], cy: sPts[sel][1]}});
+    }}
+    show($('csel'), sel >= 0); show($('ssel'), sel >= 0);
+    return h;
+  }}
+  function clear() {{
+    ['xh','xd','sxh','sxd','csel','ssel'].forEach(id => show($(id), false));
+    $('tip').style.display = 'none'; $('stip').style.display = 'none';
+  }}
+  // Position a tooltip next to the cursor, relative to the chart's panel
+  // (SVG elements have no offsetTop, so measure against the panel instead).
+  function place(tip, svg, px, py) {{
+    const r = svg.getBoundingClientRect();
+    const pr = svg.parentElement.getBoundingClientRect();
     tip.style.display = 'block';
-    const px = e.clientX - r.left;
-    tip.style.left = (px > r.width - 170 ? px - 160 : px + 14) + 'px';
-    tip.style.top = (svg.offsetTop + y / sx + 10) + 'px';
+    const left = r.left - pr.left + (px > r.width - 190 ? px - 190 : px + 14);
+    tip.style.left = left + 'px';
+    tip.style.top = (r.top - pr.top + py + 14) + 'px';
+  }}
+  function toView(svg, e) {{
+    const r = svg.getBoundingClientRect(), k = svg.viewBox.baseVal.width / r.width;
+    return [(e.clientX - r.left) * k, (e.clientY - r.top) * k, k,
+            e.clientX - r.left, e.clientY - r.top];
+  }}
+  // Altitude chart
+  const cart = $('cart');
+  $('hit').addEventListener('mousemove', e => {{
+    const [x, y, k, px, py] = toView(cart, e);
+    const sel = nearest(cPts, x, y, 6);
+    const az = sel >= 0 ? S[sel][0] : Math.max(0, Math.min(360, (x - ml) / pw * 360));
+    const h = mark(az, sel);
+    $('tip').innerHTML = `Azimuth <b>${{az.toFixed(1)}}°</b> ${{compass(az)}}`
+      + `<br>Horizon <b>${{h.toFixed(1)}}°</b>` + sampleHtml(sel);
+    place($('tip'), cart, px, py);
   }});
-  hit.addEventListener('mouseleave', () => {{
-    tip.style.display = 'none';
-    xh.setAttribute('visibility','hidden'); xd.setAttribute('visibility','hidden');
+  $('hit').addEventListener('mouseleave', clear);
+  // Sky view
+  const sky = $('sky');
+  $('shit').addEventListener('mousemove', e => {{
+    const [x, y, k, px, py] = toView(sky, e);
+    const sel = nearest(sPts, x, y, 6);
+    const dx = x - cx, dy = cy - y, r = Math.hypot(dx, dy);
+    const az = sel >= 0 ? S[sel][0] : (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
+    const h = mark(az, sel);
+    const cur = 90 - Math.min(r, R) / R * 90;
+    const state = cur > h ? 'clear' : 'blocked';
+    $('stip').innerHTML = `Azimuth <b>${{az.toFixed(1)}}°</b> ${{compass(az)}}`
+      + `<br>Horizon <b>${{h.toFixed(1)}}°</b>${{h < 0 ? ' (below 0°)' : ''}}`
+      + `<br>Cursor <b>${{cur.toFixed(1)}}°</b> alt, ${{state}}` + sampleHtml(sel);
+    place($('stip'), sky, px, py);
   }});
+  $('shit').addEventListener('mouseleave', clear);
 }})();
 </script></body></html>
 """
@@ -571,6 +724,17 @@ def build_parser() -> argparse.ArgumentParser:
                    metavar="DEG",
                    help="drop samples whose heading jumps more than DEG from "
                         "the previous sample (compass glitches); e.g. 10")
+    p.add_argument("-x", "--exclude", type=parse_time_window,
+                   action="append", default=[], metavar="[FILE@]START-END",
+                   help="drop samples recorded between two times of day, "
+                        "e.g. 10:24:46-10:24:49; prefix with a file name "
+                        "(e.g. 'CDK14 Interior@...') to limit it to one "
+                        "input. Repeatable")
+    p.add_argument("--fill-gaps", type=float, default=10.0, metavar="DEG",
+                   help="within each file, interpolate across gaps up to DEG "
+                        "wide before merging files; wider gaps are left for "
+                        "other files to fill (0 disables; default: "
+                        "%(default)s)")
     p.add_argument("-b", "--bridge", type=float, default=15.0, metavar="DEG",
                    help="interpolate along each sweep between consecutive "
                         "samples up to DEG apart, so skipped bins are filled "
@@ -618,13 +782,26 @@ def main(argv: list[str] | None = None) -> int:
         print("error: no usable samples found", file=sys.stderr)
         return 1
 
-    if args.max_heading_step is not None:
-        samples, rejected = reject_heading_spikes(samples,
-                                                  args.max_heading_step)
-        log(f"heading-spike filter: dropped {len(rejected)} samples")
+    if args.exclude:
+        samples, excluded = exclude_time_windows(samples, args.exclude)
+        rejected += excluded
+        log(f"time-window exclusion: dropped {len(excluded)} samples")
 
-    bins = merge_into_bins(samples, args.resolution, args.merge,
-                           bridge=args.bridge)
+    if args.max_heading_step is not None:
+        samples, spikes = reject_heading_spikes(samples,
+                                                args.max_heading_step)
+        rejected += spikes
+        log(f"heading-spike filter: dropped {len(spikes)} samples")
+
+    # Bin each file separately and close its own short gaps before
+    # combining, so a pause in one recording is not filled by another
+    # file's (possibly much lower) values.
+    per_file = []
+    for src in dict.fromkeys(s.source for s in samples):
+        fb = merge_into_bins([s for s in samples if s.source == src],
+                             args.resolution, args.merge, bridge=args.bridge)
+        per_file.append(fill_short_gaps(fb, args.resolution, args.fill_gaps))
+    bins = combine_bins(per_file, args.merge)
     raw_bin_count = len(bins)
     bins = smooth_bins(bins, args.resolution, args.smooth, args.smooth_method)
     points = to_points(bins, args.resolution, close=not args.no_close)

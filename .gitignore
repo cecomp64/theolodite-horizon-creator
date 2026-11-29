@@ -16,7 +16,7 @@ output/
 # Theodolite exports contain precise GPS coordinates of where they were
 # recorded. Kept out of the repo by default; remove this line (or use
 # `git add -f`) to commit sample data deliberately.
-*.csv
+#*.csv
 
 # Editors / OS
 .vscode/
