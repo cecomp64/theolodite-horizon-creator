@@ -1,6 +1,6 @@
 # theodolite2hrz
 
-Converts CSV exports from the Theodolite app into a horizon file (`.ghrz` / `.hrz`)
+Converts CSV exports from the Theodolite app into a horizon file (`.hrz` / `.ghrz`)
 for N.I.N.A., Stellarium (polygonal landscape) and other tools that read
 `azimuth altitude` pairs.
 
@@ -10,14 +10,14 @@ Python 3.10+ and the standard library only. Nothing to install.
 
 ```sh
 # One sweep, with a chart to check the result
-python3 theodolite2hrz.py "outdoor.csv" -o outdoor.ghrz --plot outdoor.html
+python3 theodolite2hrz.py "outdoor.csv" -o outdoor.hrz --plot outdoor.html
 
 # Several sweeps merged into one horizon (keeps the highest reading at each azimuth)
-python3 theodolite2hrz.py sweep1.csv sweep2.csv -o horizon.ghrz
+python3 theodolite2hrz.py sweep1.csv sweep2.csv -o horizon.hrz
 
 # Telescope inside an observatory: interior obstructions plus the outdoor horizon
 python3 theodolite2hrz.py "CDK14 Interior Obstructions.csv" "outdoor.csv" \
-    -o CDK14-effective.ghrz --plot CDK14-effective.html
+    -o CDK14-effective.hrz --plot CDK14-effective.html
 ```
 
 Always pass `--plot` the first time you convert a recording. Most problems
@@ -27,7 +27,7 @@ described below are obvious in the chart and hard to see in the numbers.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `-o, --output FILE` | `horizon.ghrz` | Output file; `-` writes to stdout |
+| `-o, --output FILE` | `horizon.hrz` | Output file; `-` writes to stdout |
 | `-p, --plot FILE.html` | off | Also write an interactive chart: samples, horizon, rejected samples and gaps, plus a polar sky view. Hover to read values; point at a sample to see its time and file. Legend checkboxes show or hide the sample and rejected points |
 | `--hide-samples` | | Open the `--plot` chart with the sample points hidden |
 | `-m, --merge {max,min}` | `max` | Which altitude to keep when several readings fall in the same azimuth bin |
@@ -254,7 +254,7 @@ a 75° gap is a guess: re-sweep that direction if it matters.
   at a map. Star charts drawn as if looking up put east on the left.
 - **Rim:** the outer ring is 0°. Negative altitudes, such as wall tops below a
   telescope, are drawn on the rim. Hover to see the real value.
-- **File unaffected:** this only changes the chart. The `.ghrz` file keeps the
+- **File unaffected:** this only changes the chart. The `.hrz` file keeps the
   negative values.
 
 ## Troubleshooting
@@ -276,5 +276,5 @@ a 75° gap is a guess: re-sweep that direction if it matters.
 
 - **N.I.N.A.:** Options → General → Astrometry → Horizon, then select the file.
 - **Stellarium:** in the landscape's `landscape.ini`, set `type = polygonal` and
-  `polygonal_horizon_list = horizon.ghrz`. Also set
+  `polygonal_horizon_list = horizon.hrz`. Also set
   `polygonal_horizon_list_mode = azDeg_altDeg`.

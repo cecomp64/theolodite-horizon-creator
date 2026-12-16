@@ -9,10 +9,10 @@ landscape `polygonal_horizon_list`) and other tools using the same format.
 Examples
 --------
     # One file, default 1-degree bins, keep the highest altitude per bin
-    python3 theodolite2hrz.py "SV130 Interior.csv" -o sv130.ghrz
+    python3 theodolite2hrz.py "SV130 Interior.csv" -o sv130.hrz
 
     # Merge several sweeps, keep the lowest altitude, smooth over 5 degrees
-    python3 theodolite2hrz.py *.csv --merge min --smooth 5 -o horizon.ghrz
+    python3 theodolite2hrz.py *.csv --merge min --smooth 5 -o horizon.hrz
 """
 
 from __future__ import annotations
@@ -733,7 +733,7 @@ def build_parser() -> argparse.ArgumentParser:
                     "horizon file (.hrz/.ghrz).")
     p.add_argument("inputs", nargs="+", type=Path,
                    help="one or more Theodolite CSV files to merge")
-    p.add_argument("-o", "--output", default="horizon.ghrz",
+    p.add_argument("-o", "--output", default="horizon.hrz",
                    help="output file, or '-' for stdout (default: %(default)s)")
     p.add_argument("-m", "--merge", choices=("max", "min"), default="max",
                    help="how to merge readings that fall in the same azimuth "
